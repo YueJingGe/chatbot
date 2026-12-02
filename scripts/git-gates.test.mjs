@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function runHook(hook, tddStatus, ledgerStatus = 0, useSetE = true) {
+function runHook(hook, tddStatus, ledgerStatus = 0, useSetE = true, stdin = "") {
   // 替换外部命令，确保测试不执行真实 Git 操作或 lint-staged 修改。
   // useSetE 默认 true：镜像 husky 包装器 .husky/_/h 的 `sh -e "$s"` 调用方式。
   const commands = `
@@ -22,7 +22,7 @@ git() {
 node() {
   case "$1" in
     scripts/check-frontend-tdd.mjs) echo tdd-checked; return "$GATE_TEST_TDD_STATUS" ;;
-    scripts/push-gate.mjs) echo ledger-checked; return "$GATE_TEST_LEDGER_STATUS" ;;
+    scripts/push-gate.mjs) echo "ledger-checked:$*"; return "$GATE_TEST_LEDGER_STATUS" ;;
   esac
 }
 npx() { echo lint-staged-ran; return 0; }
@@ -31,7 +31,7 @@ npx() { echo lint-staged-ran; return 0; }
   const shellArgs = useSetE ? ["-e", "-c", script] : ["-c", script];
   return spawnSync("/bin/sh", shellArgs, {
     cwd: root,
-    input: "",
+    input: stdin,
     encoding: "utf8",
     env: {
       PATH: process.env.PATH,
@@ -65,6 +65,51 @@ test("pre-push 的严格 ledger 门禁失败时停止推送", () => {
 test("检查成功时 commit 和 push hooks 正常放行", () => {
   assert.equal(runHook(".husky/pre-commit", 0).status, 0);
   assert.equal(runHook(".husky/pre-push", 0).status, 0);
+});
+
+test("删除远端分支时 ledger 门禁不接收零 OID", () => {
+  // Git 删除远端分支时 pre-push 的 local_oid 为全零，不能作为 --head 传给 push-gate
+  const zeroOid = "0".repeat(40);
+  const result = runHook(
+    ".husky/pre-push",
+    0,
+    0,
+    true,
+    `(delete) ${zeroOid} refs/heads/release/v1.1.8 cbd0a8901c0da1b5d570b5aeb593e057c3b8a2a9\n`
+  );
+
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /ledger-checked/);
+  assert.doesNotMatch(result.stdout, new RegExp(zeroOid));
+});
+
+test("正常推送时 ledger 门禁仍以实际提交作为 head", () => {
+  const localOid = "1".repeat(40);
+  const remoteOid = "2".repeat(40);
+  const result = runHook(
+    ".husky/pre-push",
+    0,
+    0,
+    true,
+    `refs/heads/feature/x ${localOid} refs/heads/feature/x ${remoteOid}\n`
+  );
+
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, new RegExp(`--head ${localOid}`));
+});
+
+test("删除 main 分支仍然被拦截", () => {
+  const zeroOid = "0".repeat(40);
+  const result = runHook(
+    ".husky/pre-push",
+    0,
+    0,
+    true,
+    `(delete) ${zeroOid} refs/heads/main ${zeroOid}\n`
+  );
+
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /禁止直接 push 到 main/);
 });
 
 test("绕过 husky 直接以 sh 调用 hook 时仍靠显式退出码拦截", () => {
