@@ -133,18 +133,16 @@ function formatWeatherData(weatherData, cityName, forecastDays) {
 
 /**
  * get_weather 工具函数 — 供 Function Calling 调用
+ * 失败时必须抛错：由 server.js 的 failTool 统一发 tool_result(ok:false) 并回填模型；
+ * 若在这里把错误吞成字符串返回，卡片会显示「已完成」而正文是失败说明。
  * @param {string} location - 城市名称
  * @param {number} [forecastDays=0] - 预报天数
- * @returns {Promise<string>} 格式化的天气信息，或错误描述
+ * @returns {Promise<string>} 格式化的天气信息
  */
 async function getWeatherTool(location, forecastDays = 0) {
-  try {
-    const { latitude, longitude, name } = await geocodeCity(location);
-    const weatherData = await fetchWeather(latitude, longitude, forecastDays);
-    return formatWeatherData(weatherData, name, forecastDays);
-  } catch (error) {
-    return `天气查询失败: ${error.message}`;
-  }
+  const { latitude, longitude, name } = await geocodeCity(location);
+  const weatherData = await fetchWeather(latitude, longitude, forecastDays);
+  return formatWeatherData(weatherData, name, forecastDays);
 }
 
 module.exports = { getWeatherTool };

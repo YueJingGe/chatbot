@@ -26,9 +26,23 @@ describe("InputArea", () => {
     expect(screen.getByRole("button", { name: "发送消息" })).toBeEnabled();
   });
 
-  test("发送按钮在加载状态时被禁用", () => {
+  test("加载中时发送按钮被替换为停止按钮", () => {
     render(<InputArea {...defaultProps} inputText="hello" isLoading />);
-    expect(screen.getByRole("button", { name: "发送消息" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "发送消息" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "停止生成" })).toBeEnabled();
+  });
+
+  test("点击停止按钮时调用 onStop", () => {
+    const onStop = vi.fn();
+    render(<InputArea {...defaultProps} inputText="hello" isLoading onStop={onStop} />);
+    fireEvent.click(screen.getByRole("button", { name: "停止生成" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  test("未加载时不显示停止按钮", () => {
+    render(<InputArea {...defaultProps} inputText="hello" onStop={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "停止生成" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送消息" })).toBeInTheDocument();
   });
 
   test("传入引用时显示引用条内容", () => {

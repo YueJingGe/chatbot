@@ -50,9 +50,9 @@ export default App;
 
 > 命名导出满足 `frontend-rules.md` 的"禁止匿名默认导出"；保留 `export default App` 是为了不破坏 `main.tsx` 的现有导入方式。
 
-### 3. Props 必须解构
+### 3. Props 解构
 
-禁止 `props.xxx` 写法，props 在函数参数处直接解构：
+规则见 [`frontend-rules.md`](../harness/frontend-rules.md) 的「组件」章节，示例：
 
 ```tsx
 interface MessageListProps {
@@ -66,7 +66,7 @@ export function MessageList({ messages }: MessageListProps) {
 
 ### 4. memo 与 useCallback 配合使用
 
-叶子组件必须 `React.memo`，传给子组件的 callback 必须 `useCallback`：
+规则见 [`frontend-rules.md`](../harness/frontend-rules.md) 的「组件」章节（叶子组件 `memo`、callback `useCallback`、禁止 JSX 内联对象/函数），示例：
 
 ```tsx
 import { memo, useCallback } from "react";
@@ -96,19 +96,21 @@ function CopyIcon() {
 
 > 如果辅助组件接收 props 或参与条件渲染，建议抽到独立文件并加 `memo`。
 
-### 6. 状态归属原则
+### 6. 状态归属
 
-- 会话级数据 → `useConversation` hook；
-- 全局 UI 状态 → `App.tsx`；
-- 组件内部临时状态 → 组件自己管理；
-- 状态放在使用它的最近公共父组件，避免无意义 props 透传。
+- 会话与消息数据 → `useConversation` hook；
+- 全局 UI 与流状态（`slots`）→ `App.tsx`；
+- 组件内部临时状态 → 组件自己管理。
+
+禁止把会话、消息或流状态复制到组件内部：组件卸载会连数据一起丢。完整状态归属表见 [`frontend-context.md`](../../.agents/context/frontend-context.md)「状态归属」。
 
 示例：
 
 |状态|位置|原因|
 |:-|:-|:-|
 |`messages`|`App`（通过 `useConversation`）|全局唯一，会话切换整体替换|
-|`inputText` / `isLoading`|`App`|临时 UI 状态|
+|`inputText` / `isAtBottom` / `slots`|`App`|临时 UI 状态与流槽位|
+|`isLoading`|`App`，由 `activeSlot` 派生|不另存一份，避免与槽位不同步|
 |`expanded`|`QuestionHistoryPanel`|仅组件内部使用|
 
 ### 7. 事件处理命名
@@ -138,7 +140,7 @@ export function MessageList() {
 }
 ```
 
-> 禁止在 `.module.less` 中写全局选择器；全局样式和 CSS 变量写在 `web/src/index.css`。
+> 全局选择器红线见 [`frontend-rules.md`](../harness/frontend-rules.md) 的 CSS 章节；全局样式与 CSS 变量写在 `web/src/index.css`。
 
 ### 9. 测试文件同目录
 
@@ -155,12 +157,7 @@ components/MessageList/
 
 ### 10. 导入顺序
 
-组内按以下顺序，组间空一行：
-
-1. React / 核心库
-2. 第三方库
-3. 项目内组件 / hooks / utils
-4. 样式
+规则见 [`frontend-rules.md`](../harness/frontend-rules.md) 的「格式」章节（组间空一行），示例：
 
 ```tsx
 import { memo, useCallback } from "react";

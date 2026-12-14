@@ -1,6 +1,6 @@
 # Plan: 前端测试 Harness 引入
 
-> 对应 spec：`docs/specs/active/2026-09-21-feature-frontend-testing-harness.md` | 启动 2026-09-21
+> 对应 spec：`docs/specs/completed/2026-09-21-feature-frontend-testing-harness.md` | 启动 2026-09-21
 
 ## 任务分解
 

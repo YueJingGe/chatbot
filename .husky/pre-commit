@@ -1,4 +1,12 @@
 #!/bin/sh
+# 拦截 API key 进仓库：历史上有 .env 明文进 public 仓库被扫描器取用的先例
+# 必须放在 lint.skipLintStaged 的早退之前，否则 npm run commit 路径会绕过
+if git diff --cached -U0 | grep -qE '^\+.*(sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{20,})'; then
+  echo "❌ 暂存区疑似包含 API key（sk-* / ghp_*），已阻止提交。"
+  echo "   真实 key 放 .env（已被忽略）；示例请写成 your-api-key-here。"
+  exit 1
+fi
+
 # 若 commit/cm script 已先跑过 lint-staged，跳过重复执行
 if [ "$(git config --get --bool lint.skipLintStaged)" = "true" ]; then
   exit 0
