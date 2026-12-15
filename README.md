@@ -72,7 +72,7 @@ chatbot/
 │   ├── extensions.json                       # 推荐扩展
 │   └── settings.json                         # 编辑器设置
 ├── .husky/                                   # Git hooks
-│   └── pre-commit                            # pre-commit hook（lint-staged；commit/cm 入口已先跑过时跳过）
+│   └── pre-commit                            # pre-commit hook（API key 扫描 + check:frontend-tdd + lint-staged；commit/cm 入口已先跑 lint-staged 时跳过后两步）
 ├── ISSUES/                                   # 开发日志（按日期）
 ├── 总结/                                     # 项目总结
 ├── image/                                    # 项目截图

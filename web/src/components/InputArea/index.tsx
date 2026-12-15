@@ -8,6 +8,8 @@ interface InputAreaProps {
   setInputText: (value: string) => void;
   isLoading: boolean;
   sendMessage: () => void;
+  /** 加载中点击停止按钮时中断生成 */
+  onStop?: () => void;
   handleKeyPress: (e: KeyboardEvent<HTMLInputElement>) => void;
   /** 待发送的引用文本；存在时输入框上方展示引用条 */
   quote?: string;
@@ -21,6 +23,7 @@ const InputArea = memo(
     setInputText,
     isLoading,
     sendMessage,
+    onStop,
     handleKeyPress,
     quote,
     onClearQuote,
@@ -54,15 +57,27 @@ const InputArea = memo(
             autoComplete="off"
             aria-label="聊天输入框"
           />
-          <button
-            className={`${styles["send-button"]}${isLoading ? ` ${styles["send-button--loading"]}` : ""}`}
-            onClick={sendMessage}
-            disabled={isSendDisabled}
-            title="发送"
-            aria-label="发送消息"
-          >
-            {!isLoading && <i className="fas fa-paper-plane"></i>}
-          </button>
+          {isLoading ? (
+            <button
+              type="button"
+              className={`${styles["send-button"]} ${styles["send-button--stopping"]}`}
+              onClick={onStop}
+              title="停止生成"
+              aria-label="停止生成"
+            >
+              <i className="fas fa-stop"></i>
+            </button>
+          ) : (
+            <button
+              className={styles["send-button"]}
+              onClick={sendMessage}
+              disabled={isSendDisabled}
+              title="发送"
+              aria-label="发送消息"
+            >
+              <i className="fas fa-paper-plane"></i>
+            </button>
+          )}
         </div>
         <div className={styles.hint}>
           <i className="fas fa-keyboard"></i> Enter 发送 · Shift+Enter 换行

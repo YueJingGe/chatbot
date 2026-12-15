@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { message } from "antd";
 
 import { App } from "./App";
 import * as browser from "./utils/browser";
@@ -39,6 +40,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  // antd 的 message 挂在 body 上，不随 render 容器卸载，主动清掉避免串测试
+  document.querySelectorAll(".ant-message").forEach((node) => node.remove());
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -204,9 +207,30 @@ function createSplitSSEResponse(payload: string, splitAt: number) {
   return new Response(stream, { status: 200 });
 }
 
-function sendQuestion() {
+/** 按 pull 逐帧下发的流：可观测 cancel 是否被调用，并用尾部注释帧模拟服务端未关闭 */
+function createTrackedSSEResponse(chunks: string[], tailPings = 0) {
+  const encoder = new TextEncoder();
+  const cancel = vi.fn();
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulls < chunks.length) {
+        controller.enqueue(encoder.encode(chunks[pulls]));
+      } else if (pulls < chunks.length + tailPings) {
+        controller.enqueue(encoder.encode(": ping\n\n"));
+      } else {
+        controller.close();
+      }
+      pulls += 1;
+    },
+    cancel,
+  });
+  return { response: new Response(stream, { status: 200 }), cancel };
+}
+
+function sendQuestion(text = "帮我解释") {
   fireEvent.change(screen.getByRole("textbox", { name: "聊天输入框" }), {
-    target: { value: "帮我解释" },
+    target: { value: text },
   });
   fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
 }
@@ -238,6 +262,548 @@ describe("App SSE 分块", () => {
 
     await waitFor(() => expect(screen.getByText(/服务端出错/)).toBeInTheDocument());
     expect(localStorage.getItem("chatbot_quote")).toBe("待重试的引用");
+  });
+});
+
+describe("App 流提前退出", () => {
+  it("收到 [DONE] 后不再处理同一流中的后续帧", async () => {
+    const { response } = createTrackedSSEResponse([
+      'data: {"chunk":"前半"}\n\n',
+      "data: [DONE]\n\n",
+      'data: {"chunk":"后续帧"}\n\n',
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("前半")).toBeInTheDocument());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(screen.queryByText(/后续帧/)).not.toBeInTheDocument();
+  });
+
+  it("收到 [DONE] 后主动取消 reader 释放连接", async () => {
+    const { response, cancel } = createTrackedSSEResponse(["data: [DONE]\n\n"], 2);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(cancel).toHaveBeenCalled());
+  });
+
+  it("重连被 410 拒绝时保留引用并提示已过期", async () => {
+    localStorage.setItem("chatbot_quote", "待重试的引用");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(createTrackedSSEResponse(['data: {"chunk":"半截"}\n\n']).response)
+      .mockResolvedValueOnce(new Response("{}", { status: 410 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText(/已过期/)).toBeInTheDocument(), {
+      timeout: 3000,
+    });
+    expect(screen.getByText(/半截/)).toBeInTheDocument();
+    expect(localStorage.getItem("chatbot_quote")).toBe("待重试的引用");
+  });
+});
+
+describe("App 断线续传与停止生成", () => {
+  it("断流后带 Last-Event-ID 自动续传并补全内容", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['id: 1\ndata: {"chunk":"前半"}\n\n']).response
+      )
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['id: 2\ndata: {"chunk":"后半"}\n\n', "id: 3\ndata: [DONE]\n\n"])
+          .response
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("前半后半")).toBeInTheDocument(), {
+      timeout: 3000,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [, secondInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(firstUrl).toBe("/api/chat");
+    expect(JSON.parse(String(firstInit.body)).streamId).toBeTruthy();
+    expect(new Headers(secondInit.headers).get("Last-Event-ID")).toBe("1");
+  });
+
+  it("点停止后中断流、通知服务端并回到可发送状态", async () => {
+    const encoder = new TextEncoder();
+    const pending = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('id: 1\ndata: {"chunk":"半截"}\n\n'));
+      },
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(pending, { status: 200 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("半截")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "停止生成" }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const [stopUrl, stopInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(stopUrl).toBe("/api/chat/stop");
+    expect(JSON.parse(String(stopInit.body)).streamId).toBeTruthy();
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "发送消息" })).toBeInTheDocument()
+    );
+    // 已生成的内容保留，不弹全局错误
+    expect(screen.getByText("半截")).toBeInTheDocument();
+    expect(screen.queryByText(/抱歉，出错了/)).toBeNull();
+    // 停止属于终态：末尾给出固定说明，不再拼进正文
+    expect(screen.getByText("这条消息已停止")).toBeInTheDocument();
+    expect(screen.queryByText("已停止生成")).toBeNull();
+  });
+});
+
+describe("App 重新生成", () => {
+  it("工具栏重新生成会用新 streamId 重跑最后一条回答", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['id: 1\ndata: {"chunk":"第一版"}\n\n', "id: 2\ndata: [DONE]\n\n"])
+          .response
+      )
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['id: 1\ndata: {"chunk":"第二版"}\n\n', "id: 2\ndata: [DONE]\n\n"])
+          .response
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("第一版")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+
+    await waitFor(() => expect(screen.getByText("第二版")).toBeInTheDocument());
+    expect(screen.queryByText("第一版")).toBeNull();
+
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [secondUrl, secondInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(firstUrl).toBe("/api/chat");
+    expect(secondUrl).toBe("/api/chat");
+    const firstBody = JSON.parse(String(firstInit.body));
+    const secondBody = JSON.parse(String(secondInit.body));
+    // 重新生成必须换 streamId，否则服务端会以为是续传
+    expect(secondBody.streamId).not.toBe(firstBody.streamId);
+    // 上下文仍是原问题，且不包含被替换掉的旧回答
+    expect(secondBody.messages.map((item: { content: string }) => item.content)).toContain(
+      "帮我解释"
+    );
+    expect(secondBody.messages.map((item: { content: string }) => item.content)).not.toContain(
+      "第一版"
+    );
+  });
+  it("重新生成只带待回答问题自身的引用，不继承更早轮次的引用", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(createSSEResponse(["第一答"]))
+      .mockResolvedValueOnce(createSSEResponse(["第二答"]))
+      .mockResolvedValueOnce(createSSEResponse(["第二答重生成"]));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    // 第一轮：带引用提问
+    const anchor = mountSelectableHost("被引用的原文");
+    mockSelection("被引用的原文", anchor);
+    fireEvent.mouseUp(document);
+    fireEvent.click(screen.getByRole("button", { name: "引用" }));
+    sendQuestion("第一问");
+    await waitFor(() => expect(screen.getByText("第一答")).toBeInTheDocument());
+
+    // 第二轮：不带引用
+    sendQuestion("第二问");
+    await waitFor(() => expect(screen.getByText("第二答")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+    await waitFor(() => expect(screen.getByText("第二答重生成")).toBeInTheDocument());
+
+    const [, init] = fetchMock.mock.calls[2] as [string, RequestInit];
+    const messages = JSON.parse(String(init.body)).messages as { mimeType?: string }[];
+    // 第二问本身没有引用，就不能把第一轮的旧引用带进请求体
+    expect(messages.filter((msg) => msg.mimeType === "ref_text/plain")).toEqual([]);
+  });
+});
+
+describe("App 断网提示与点击续传", () => {
+  const originalOnLine = Object.getOwnPropertyDescriptor(window.navigator, "onLine");
+
+  function setNetworkOnline(value: boolean) {
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      get: () => value,
+    });
+    act(() => {
+      window.dispatchEvent(new Event(value ? "online" : "offline"));
+    });
+  }
+
+  afterEach(() => {
+    if (originalOnLine) {
+      Object.defineProperty(window.navigator, "onLine", originalOnLine);
+    }
+  });
+
+  it("断网后立刻中断本轮并给出可刷新提示，不调用停止接口", async () => {
+    const { response } = createTrackedSSEResponse(['id: 1\ndata: {"chunk":"半截"}\n\n'], 30);
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("半截")).toBeInTheDocument());
+
+    setNetworkOnline(false);
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /网络已断开/ })).toBeInTheDocument()
+    );
+    // 离线只中断本地读流；调 stop 会立刻拆掉服务端的 60s 宽限期，续传就没了
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("恢复网络后点击提示，用原 streamId 与 Last-Event-ID 继续", async () => {
+    const first = createTrackedSSEResponse(['id: 1\ndata: {"chunk":"半截"}\n\n'], 30);
+    const second = createTrackedSSEResponse([
+      'id: 2\ndata: {"chunk":"补全"}\n\n',
+      "id: 3\ndata: [DONE]\n\n",
+    ]);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(second.response);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("半截")).toBeInTheDocument());
+    setNetworkOnline(false);
+    const notice = await screen.findByRole("button", { name: /网络已断开/ });
+
+    setNetworkOnline(true);
+    fireEvent.click(notice);
+
+    await waitFor(() => expect(screen.getByText("半截补全")).toBeInTheDocument());
+
+    const [, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [secondUrl, secondInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(secondUrl).toBe("/api/chat");
+    expect(JSON.parse(String(secondInit.body)).streamId).toBe(
+      JSON.parse(String(firstInit.body)).streamId
+    );
+    expect(new Headers(secondInit.headers).get("Last-Event-ID")).toBe("1");
+  });
+
+  it("续传过期后改为重新生成：新 streamId 且替换旧内容", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(createTrackedSSEResponse(['data: {"chunk":"半截"}\n\n']).response)
+      .mockResolvedValueOnce(new Response("{}", { status: 410 }))
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['data: {"chunk":"重新生成的内容"}\n\n', "data: [DONE]\n\n"])
+          .response
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    const regenerate = await screen.findByRole("button", { name: /已过期/ }, { timeout: 3000 });
+    fireEvent.click(regenerate);
+
+    await waitFor(() => expect(screen.getByText("重新生成的内容")).toBeInTheDocument());
+    expect(screen.queryByText("半截")).toBeNull();
+
+    const [, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [, regenerateInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(JSON.parse(String(regenerateInit.body)).streamId).not.toBe(
+      JSON.parse(String(firstInit.body)).streamId
+    );
+  });
+
+  it("探测确认服务端超时中止时，显示生成超时文案而不是网络异常", async () => {
+    // 探测接口返回已中止：重试耗尽后不能还让用户反复「点刷新」
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).startsWith("/api/chat/stream/")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ status: "aborted", lastSeq: 1, stopReason: "timeout" }), {
+            status: 200,
+          })
+        );
+      }
+      return Promise.resolve(
+        createTrackedSSEResponse(['id: 1\ndata: {"chunk":"半截"}\n\n']).response
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("半截")).toBeInTheDocument());
+    // 重试退避总时长约 3.5s，给足探测与渲染时间
+    await screen.findByText(/生成超时，已中止/, {}, { timeout: 8000 });
+    expect(screen.queryByRole("button", { name: /请求异常/ })).toBeNull();
+  }, 12000);
+});
+
+/** 手动下发帧的流：不关闭，用于模拟「该会话还在生成中」 */
+function createManualSSEResponse() {
+  const encoder = new TextEncoder();
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef = controller;
+    },
+  });
+  return {
+    response: new Response(stream, { status: 200 }),
+    push: (chunk: string) => controllerRef?.enqueue(encoder.encode(chunk)),
+  };
+}
+
+/** 侧栏新建按钮带图标，accessible name 含图标标签，用文本定位更稳 */
+function newConversation() {
+  fireEvent.click(screen.getByText("新建对话").closest("button") as HTMLElement);
+}
+
+describe("App 多会话并发", () => {
+  it("允许 3 个会话同时生成，第 4 个被拒绝并保留输入", async () => {
+    // antd message 异步渲染到 body，直接用 spy 断言调用，避免等动画
+    const warningSpy = vi.spyOn(message, "warning").mockImplementation((() => undefined) as never);
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(createManualSSEResponse().response));
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = render(<App />);
+
+    sendQuestion("问题一");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    for (const text of ["问题二", "问题三"]) {
+      newConversation();
+      sendQuestion(text);
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledTimes(["问题二"].includes(text) ? 2 : 3)
+      );
+    }
+
+    // 第 4 个会话：新建成功，但发送被并发上限拒绝
+    newConversation();
+    sendQuestion("问题四");
+
+    await waitFor(() =>
+      expect(warningSpy).toHaveBeenCalledWith(
+        "当前已达到最大并发会话，请关闭或等待其他回答完毕后再开启新会话"
+      )
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // 拒绝时不吞输入，用户关掉某个会话后可直接重发
+    expect(screen.getByRole("textbox", { name: "聊天输入框" })).toHaveValue("问题四");
+    // 也没有凭空插入新的问答消息
+    expect(container.querySelectorAll("[data-message-id]").length).toBe(1);
+  });
+
+  it("切换会话后后台流只写回自己的会话，不串写当前会话", async () => {
+    const first = createManualSSEResponse();
+    const second = createManualSSEResponse();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(second.response);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    sendQuestion("问题甲");
+    first.push('data: {"chunk":"甲一"}\n\n');
+    await waitFor(() => expect(screen.getByText("甲一")).toBeInTheDocument());
+
+    // 甲仍在生成时就切到新会话并提问
+    newConversation();
+    sendQuestion("问题乙");
+    second.push('data: {"chunk":"乙一"}\n\n');
+    await waitFor(() => expect(screen.getByText("乙一")).toBeInTheDocument());
+    expect(screen.queryByText("甲一")).toBeNull();
+
+    // 甲的流继续产出：不能出现在乙的会话里
+    first.push('data: {"chunk":"甲二"}\n\n');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText(/甲二/)).toBeNull();
+    expect(screen.getByText("乙一")).toBeInTheDocument();
+
+    // 切回甲：内容完整落在甲自己身上
+    fireEvent.click(screen.getByRole("button", { name: "问题甲" }));
+    await waitFor(() => expect(screen.getByText("甲一甲二")).toBeInTheDocument());
+    expect(screen.queryByText("乙一")).toBeNull();
+  });
+});
+
+describe("App 工具调用卡片", () => {
+  const originalOnLine = Object.getOwnPropertyDescriptor(window.navigator, "onLine");
+
+  function setNetworkOnline(value: boolean) {
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      get: () => value,
+    });
+    act(() => {
+      window.dispatchEvent(new Event(value ? "online" : "offline"));
+    });
+  }
+
+  afterEach(() => {
+    if (originalOnLine) {
+      Object.defineProperty(window.navigator, "onLine", originalOnLine);
+    }
+  });
+
+  it("tool_call 与 tool_result 帧聚合为一张已完成的卡片", async () => {
+    const { response } = createTrackedSSEResponse([
+      'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"},"message":"🌤️ 正在查询杭州的天气..."}\n\n',
+      'data: {"status":"tool_result","tool":"get_weather","toolCallId":"call_0","ok":true,"result":"杭州晴 28℃"}\n\n',
+      'data: {"chunk":"杭州今天晴"}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("杭州今天晴")).toBeInTheDocument());
+    expect(screen.getByText("get_weather")).toBeInTheDocument();
+    expect(screen.getByText("已完成")).toBeInTheDocument();
+  });
+
+  it("tool_result 帧的 message 覆盖卡片摘要为完成态文案", async () => {
+    const { response } = createTrackedSSEResponse([
+      'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"},"message":"🌤️ 正在查询杭州的天气..."}\n\n',
+      'data: {"status":"tool_result","tool":"get_weather","toolCallId":"call_0","ok":true,"result":"杭州晴 28℃","message":"🌤️ 已查询杭州的天气"}\n\n',
+      'data: {"chunk":"杭州今天晴"}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("杭州今天晴")).toBeInTheDocument());
+    expect(screen.getByText("🌤️ 已查询杭州的天气")).toBeInTheDocument();
+    // 进行时文案必须被替换，不能与「已完成」徽标并列
+    expect(screen.queryByText("🌤️ 正在查询杭州的天气...")).toBeNull();
+  });
+
+  it("tool_result 失败帧只落到卡片，不中断流、不弹全局错误", async () => {
+    const { response } = createTrackedSSEResponse([
+      'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"},"message":"🌤️ 正在查询杭州的天气..."}\n\n',
+      'data: {"status":"tool_result","tool":"get_weather","toolCallId":"call_0","ok":false,"error":"工具执行失败: 天气接口 500"}\n\n',
+      'data: {"chunk":"天气服务暂时不可用"}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("天气服务暂时不可用")).toBeInTheDocument());
+    expect(screen.queryByText(/抱歉，服务端出错/)).toBeNull();
+    expect(screen.getByText("失败")).toBeInTheDocument();
+
+    const cardButton = screen.getByText("get_weather").closest("button");
+    expect(cardButton).not.toBeNull();
+    fireEvent.click(cardButton as HTMLButtonElement);
+    expect(screen.getByText("工具执行失败: 天气接口 500")).toBeInTheDocument();
+  });
+
+  it("只有 tool_call 就断流时卡片落到调用结果未知，不卡在执行中", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse([
+          'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"}}\n\n',
+        ]).response
+      )
+      // 断流后重连发现续传目标已过期，不再重试
+      .mockResolvedValueOnce(new Response("{}", { status: 410 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("调用结果未知")).toBeInTheDocument());
+    expect(screen.queryByText("执行中")).toBeNull();
+  });
+
+  it("续传时继承已有工具卡片，结果帧能归位到原卡片", async () => {
+    const first = createTrackedSSEResponse(
+      [
+        'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"}}\n\n',
+      ],
+      30
+    );
+    const second = createTrackedSSEResponse([
+      'data: {"status":"tool_result","tool":"get_weather","toolCallId":"call_0","ok":true,"result":"杭州晴 28℃"}\n\n',
+      'data: {"chunk":"杭州今天晴"}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(second.response);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    // 工具调用进行中时断网，卡片保留在气泡里
+    await waitFor(() => expect(screen.getByText("执行中")).toBeInTheDocument());
+    setNetworkOnline(false);
+    const notice = await screen.findByRole("button", { name: /网络已断开/ });
+
+    setNetworkOnline(true);
+    fireEvent.click(notice);
+
+    await waitFor(() => expect(screen.getByText("杭州今天晴")).toBeInTheDocument());
+    expect(screen.getByText("已完成")).toBeInTheDocument();
+    // 续传后结果帧必须归位到断线前的那张卡片，入参不能丢
+    const cardButton = screen.getByText("get_weather").closest("button");
+    fireEvent.click(cardButton as HTMLButtonElement);
+    expect(screen.queryByText("入参无法解析")).toBeNull();
+    expect(screen.getByText(/"location": "杭州"/)).toBeInTheDocument();
+  });
+
+  it("重新生成会清空上一轮的工具卡片", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse([
+          'data: {"status":"tool_call","tool":"get_weather","toolCallId":"call_0","args":{"location":"杭州"}}\n\n',
+          'data: {"status":"tool_result","tool":"get_weather","toolCallId":"call_0","ok":true,"result":"杭州晴 28℃"}\n\n',
+          'data: {"chunk":"杭州今天晴"}\n\n',
+          "data: [DONE]\n\n",
+        ]).response
+      )
+      .mockResolvedValueOnce(
+        createTrackedSSEResponse(['data: {"chunk":"重跑的回答"}\n\n', "data: [DONE]\n\n"]).response
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    sendQuestion();
+
+    await waitFor(() => expect(screen.getByText("已完成")).toBeInTheDocument());
+
+    await fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+    await waitFor(() => expect(screen.getByText("重跑的回答")).toBeInTheDocument());
+    // 上一轮的工具调用属于旧回答，不能残留到新回答上
+    expect(screen.queryByText("get_weather")).toBeNull();
   });
 });
 
@@ -336,8 +902,8 @@ describe("App 选区引用与复制", () => {
     );
   });
 
-  it("发送失败时保留引用便于重试", async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error("网络错误"));
+  it("请求被拒绝时保留引用便于重试", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 400 }));
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
 
@@ -351,8 +917,8 @@ describe("App 选区引用与复制", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
 
-    await waitFor(() => expect(screen.getByText(/抱歉，出错了/)).toBeInTheDocument());
-    // 发送失败引用条保留（气泡错误消息与选区容器均含同文本，用关闭按钮区分）
+    await waitFor(() => expect(screen.getByText(/请求异常/)).toBeInTheDocument());
+    // 发送失败引用条保留（气泡提示与选区容器均含同文本，用关闭按钮区分）
     const quoteBar = screen.getByRole("button", { name: "关闭引用" }).parentElement;
     expect(quoteBar).toHaveTextContent("被引用的原文");
   });
@@ -384,5 +950,33 @@ describe("App 选区引用与复制", () => {
     await waitFor(() => expect(screen.getByText(/服务端出错/)).toBeInTheDocument());
     const quoteBar = screen.getByRole("button", { name: "关闭引用" }).parentElement;
     expect(quoteBar).toHaveTextContent("被引用的原文");
+  });
+
+  it("服务端中止帧到来时保留已生成内容", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ chunk: "已经生成的内容" })}\n\n` +
+              `data: ${JSON.stringify({ error: "生成超时，已中止" })}\n\n`
+          )
+        );
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(stream, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "聊天输入框" }), {
+      target: { value: "写两千字" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    // 中止帧是终态：立即收尾，不再重连
+    await waitFor(() => expect(screen.getByText(/生成超时，已中止/)).toBeInTheDocument());
+    expect(screen.getByText(/已经生成的内容/)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
