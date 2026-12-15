@@ -49,13 +49,42 @@ function loadConversations(): Conversation[] {
             typeof c.updatedAt === "number"
         )
       ) {
-        return parsed;
+        return sanitizeForStorage(parsed);
       }
     }
   } catch {
     /* 解析失败，使用默认值 */
   }
   return [];
+}
+
+/**
+ * 流状态只对当前页面有效：落盘/加载边界统一降级，
+ * 避免刷新后出现指向已消失 run 的续传入口
+ */
+function sanitizeForStorage(conversations: Conversation[]): Conversation[] {
+  return conversations.map((conversation) => ({
+    ...conversation,
+    messages: conversation.messages.map((item): ConversationMessage => {
+      // 只有终态说明值得保留；offline / network / expired 依赖仍然活着的服务端 run
+      const keptInterrupt =
+        item.interrupt && (item.interrupt.kind === "stopped" || item.interrupt.kind === "aborted")
+          ? { kind: item.interrupt.kind, text: item.interrupt.text }
+          : undefined;
+      // 跨页后不可能再收到 tool_result，执行中一律按未知结果收尾
+      const settledToolCalls = item.toolCalls?.map((call) =>
+        call.status === "running" ? { ...call, status: "unknown" as const } : call
+      );
+      return {
+        id: item.id,
+        role: item.role,
+        content: item.content,
+        ...(item.quote ? { quote: item.quote } : {}),
+        ...(keptInterrupt ? { interrupt: keptInterrupt } : {}),
+        ...(settledToolCalls && settledToolCalls.length > 0 ? { toolCalls: settledToolCalls } : {}),
+      };
+    }),
+  }));
 }
 
 function loadActiveId(): string | null {
@@ -68,7 +97,10 @@ function loadActiveId(): string | null {
 
 function saveConversations(conversations: Conversation[]) {
   try {
-    localStorage.setItem(STORAGE_KEY_CONVERSATIONS, JSON.stringify(conversations));
+    localStorage.setItem(
+      STORAGE_KEY_CONVERSATIONS,
+      JSON.stringify(sanitizeForStorage(conversations))
+    );
   } catch {
     /* 存储满或禁止访问，保留内存状态 */
   }
@@ -144,11 +176,12 @@ export function useConversation() {
     };
   }, []);
 
+  // 写入必须显式指定会话：后台会话的流在 activeId 已切走时也要能写回自己
   const updateMessages = useCallback(
-    (newMessages: ConversationMessage[]) => {
+    (conversationId: string, newMessages: ConversationMessage[]) => {
       setConversations((prev) => {
         const next = prev.map((c) => {
-          if (c.id !== activeId) return c;
+          if (c.id !== conversationId) return c;
           const title = c.messages.some((m) => m.role === "user")
             ? c.title
             : getConversationTitle(newMessages);
@@ -158,15 +191,15 @@ export function useConversation() {
         return next;
       });
     },
-    [activeId, persistConversations]
+    [persistConversations]
   );
 
   // 基于 state 最新值，局部更新 assistant 消息（避免闭包快照覆盖）
   const updateAssistantMessage = useCallback(
-    (assistantId: string, patch: Partial<ConversationMessage>) => {
+    (conversationId: string, assistantId: string, patch: Partial<ConversationMessage>) => {
       setConversations((prev) => {
         const next = prev.map((c) => {
-          if (c.id !== activeId) return c;
+          if (c.id !== conversationId) return c;
           const msgs = c.messages.map((m) => (m.id === assistantId ? { ...m, ...patch } : m));
           return { ...c, messages: msgs, updatedAt: Date.now() };
         });
@@ -174,7 +207,7 @@ export function useConversation() {
         return next;
       });
     },
-    [activeId, persistConversations]
+    [persistConversations]
   );
 
   const createConversation = useCallback((): boolean => {

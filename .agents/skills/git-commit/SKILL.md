@@ -21,7 +21,7 @@ description: Git 提交工作流（commit message 格式 + 本地 commit）。co
 9. **推送确认**：询问用户"是否推送？"，等待明确回复
 10. 用户确认后，执行 `git-branch` skill 的 push 段（检查落后 → 确定目标分支 → push）
 
-> 工具检查（lint-staged）由 husky pre-commit 钩子兜底。
+> 工具检查（API key 扫描 + `check:frontend-tdd` + lint-staged）由 husky pre-commit 钩子兜底；API key 扫描对任何提交都生效，只有 `check:frontend-tdd` 与 lint-staged 会在 `commit`/`cm` 入口已先跑过时跳过。
 > 任何一步用户未确认或回复"否"/"不"，则停止，不继续后续动作。
 > 步骤 6 的 message 确认未通过前，不得执行 commit；反例：收到"提交"后直接列出文件与 message 并 commit（未做交互式确认）。
 

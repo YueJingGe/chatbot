@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function runHook(hook, tddStatus, ledgerStatus = 0, useSetE = true, stdin = "") {
+function runHook(hook, tddStatus, ledgerStatus = 0, useSetE = true, stdin = "", diffOutput = "") {
   // 替换外部命令，确保测试不执行真实 Git 操作或 lint-staged 修改。
   // useSetE 默认 true：镜像 husky 包装器 .husky/_/h 的 `sh -e "$s"` 调用方式。
   const commands = `
@@ -16,6 +16,7 @@ git() {
   case "$1" in
     rev-parse) echo feature/review-tests ;;
     config) return 1 ;;
+    diff) printf '%s\n' "$GATE_TEST_DIFF" ;;
     *) return 0 ;;
   esac
 }
@@ -37,6 +38,7 @@ npx() { echo lint-staged-ran; return 0; }
       PATH: process.env.PATH,
       GATE_TEST_TDD_STATUS: String(tddStatus),
       GATE_TEST_LEDGER_STATUS: String(ledgerStatus),
+      GATE_TEST_DIFF: diffOutput,
     },
   });
 }
@@ -110,6 +112,23 @@ test("删除 main 分支仍然被拦截", () => {
 
   assert.equal(result.status, 1);
   assert.match(result.stdout, /禁止直接 push 到 main/);
+});
+
+test("pre-commit 拦截暂存区里的 API key", () => {
+  // 必须拼接：字面量整串会被 .husky/pre-commit 自身拦住，导致本文件无法提交
+  const stagedDiff = ["+DEEPSEEK_API_KEY=", "sk-", "fake1234567890abcd"].join("");
+  const result = runHook(".husky/pre-commit", 0, 0, true, "", stagedDiff);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /API key/);
+  assert.doesNotMatch(result.stdout, /lint-staged-ran/);
+});
+
+test("暂存区无 key 时 key 扫描不干扰放行", () => {
+  const result = runHook(".husky/pre-commit", 0, 0, true, "", "+const answer = 42;");
+
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /lint-staged-ran/);
 });
 
 test("绕过 husky 直接以 sh 调用 hook 时仍靠显式退出码拦截", () => {
