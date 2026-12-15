@@ -173,3 +173,111 @@
 - Reused: 现有 React refs、ReadableStream、AbortController、Node 内置测试运行器与 Vitest，未新增依赖。
 - Why the change is unavoidable: 用户要求按优先级修复审查发现的问题；修复前的回归测试已复现回复丢失、引用误清空、超时失效、定时器遗留和门禁错误放行。
 - Smaller-diff alternative considered: 仅修改实现但不接入自动回归检查。被否决，因为现有测试曾全部通过却未覆盖这些异常路径，需要让后续 check:all 和 CI 能持续发现回归。
+
+### 2026-12-08 | core | 工具调用升级为结构化帧 + 可折叠卡片
+
+- Added: `tool_call` 帧补 `toolCallId` 与 `args`（`arguments` 解析失败时为 `null`）；新增 `tool_result` 帧，携带 `ok` + `result` / `error`，并用可选 `message` 给出完成态摘要（过去式，如「已查询杭州的天气」）。`web/src/types/conversation.ts` 新增 `ToolCallStatus`（`running` / `success` / `error` / `unknown`）、`ToolCallRecord`（`id` / `tool` / `args` / `status` / `result?` / `error?` / `message?`）与 `ConversationMessage.toolCalls`。新增 `web/src/components/ToolCard/`：原生 `<button aria-expanded aria-controls>` 折叠卡片，四态文案（执行中 / 已完成 / 失败 / 调用结果未知），展开显示入参与结果或错误。`server/server.js` 用 `buildToolStatusMessage` / `buildToolDoneMessage` 分别生成进行时与完成态文案；入参非法、工具不支持、执行抛错三条失败路径统一走 `failTool()`，都发 `tool_result(ok:false)` 并向模型回填 `role:"tool"` 消息。`server/weather.js` 的 `getWeatherTool` 失败时直接抛错。
+- Changed: `web/src/App.tsx` 按 `toolCallId` 新建/更新卡片，`tool_result` 的 `message` 覆盖 `tool_call` 的进行时文案、`ok` 决定成功/失败终态；整条流的失败判定收窄为 `data.error && data.status !== "tool_result"`，工具失败帧不再中断读取。流结束时仍为 `running` 的卡片在 `finally` 里统一落 `unknown`；续传继承已记录的卡片，`tool_result` 仍按 `toolCallId` 归位。
+- Removed: `web/src/App.tsx` 中把 `data.status` 直接写进 `statusMessage` 的分支；`server.js` 中未包裹 try/catch 的 `JSON.parse(arguments)` 与内联状态文案三目表达式；`weather.js` 中把错误吞成字符串的 try/catch。
+- Why the change is unavoidable: 只带 `tool` + `message` 的帧无法表达成功/失败与结果，前端无从判断工具是否执行成功、失败原因是什么；`JSON.parse(arguments)` 抛错会让整条流以「处理中断」结束；工具内部吞错则让卡片显示「已完成」而正文是失败说明，模型也拿不到 `ok:false` 无法自我修正。
+- Smaller-diff alternative considered: 只在前端把 `message` 渲染成折叠样式、不改契约。被否决：没有 `tool_result` 就无法表达成功/失败/结果，也无法在断流时把卡片落到确定终态。
+
+涉及文件：
+
+- docs/harness/architecture.md
+- docs/harness/backend-rules.md
+- server/server.js
+- server/server.test.js
+- server/weather.js
+- server/weather.test.js
+- web/src/App.tsx
+- web/src/App.test.tsx
+- web/src/types/conversation.ts
+- web/src/components/MessageList/index.tsx
+- web/src/components/MessageList/index.module.less
+- web/src/components/MessageList/index.test.tsx
+- web/src/components/ToolCard/index.tsx
+- web/src/components/ToolCard/index.module.less
+- web/src/components/ToolCard/index.test.tsx
+
+### 2026-12-08 | core | 可续传流注册表：断线续传 + 停止生成 + 三段式超时
+
+- Added: 新增 `server/stream-registry.js`（进程内 run 注册表：`push` 自动加 `id:` 并入缓冲、`framesSince` 重放、`attach` 接管旧连接、`detach`、`settle`、`stop`、`dispose`、`sweep`；常量 `MAX_FRAMES=2000` / `MAX_RUNS=50` / `GRACE_MS=60s` / `RETENTION_MS=15s` / `SWEEP_INTERVAL_MS=10s`）。`server.js` 的 `/api/chat` 接入注册表：请求带 `streamId` 即建 run、每帧带 `id: <seq>`；请求带 `streamId` 且存在 `Last-Event-ID` 请求头（含 `0`）即续传语义，只补发该序号之后的帧，run 不存在或序号早于缓冲起点一律 `410`；注册表满且无可淘汰对象返回 `503`。新增 `POST /api/chat/stop`（命中 run 即 `stop(run, "user")`，未知/已结束的 `streamId` 幂等返回 `{ ok: true }`）与只读探测接口 `GET /api/chat/stream/:streamId`（返回 `{ status, lastSeq, stopReason }`，未命中 `404`，不注册订阅者、不刷活性时间）。
+- Added: 三段式超时替代单一整轮超时：`TOTAL_TIMEOUT`（整轮，默认 300s，保留 `REQUEST_TIMEOUT` 回退）、`FIRST_TOKEN_TIMEOUT`（45s，每轮 `create` 前重置）、`INTER_TOKEN_TIMEOUT`（60s，每个 chunk 重置）；计时器只标记 `run.stopReason="timeout"` 再 `abort()`，由 `endAborted()` 统一收尾。`for await` 结束后清包间计时并检查 `controller.signal.aborted`——DashScope 兼容模式下 abort 会让上游流静默结束，只看 `finish_reason` 会把截断回答当正常完成。中止来源为 `timeout` / `grace` 时先补发 `{ "error": … }` 原因帧再 `res.end()`，`user` 不发帧，三者都不补发 `[DONE]` 且 run 终态置 `aborted`。
+- Changed: 写帧统一走 `send()`（有 run 进缓冲并广播，无 run 直写 `res`）；心跳为每 5s 一条 `: ping` 注释帧，只写当前连接、不进续传缓冲，续传连接自带心跳；`res` 触发 `close` 且未 `writableEnded` 时，无 run 直接 `abort()` 上游，有 run 只 `detach()` 并进入 60s 宽限（从最后一个订阅者离开起算，生成侧 `push` 不重置）。巡检回收已结束的 run 时，断线过的 run 必须同时满足保留期与宽限期。
+- Added: `web/vite.config.ts` 的 `proxy.configure` 监听 `proxyReq`，在 `res` close 且 `!res.writableEnded` 时 `proxyReq.destroy()`：Vite 默认只 `proxyRes.pipe(res)`，不传播浏览器断开，dev 下 `res.on("close")` 不触发、宽限期永不启动。
+- Reused: 复用现有 SSE 写帧协议、`AbortController`、`generateUuid`、`node --test`；未新增依赖、未改 lock。
+- Why the change is unavoidable: 断线后前端只能整条重发，模型会重算全部内容，费用与等待时间翻倍且工具调用会重复执行；关页或点停止后上游仍在生成，白白烧 token。没有中止原因帧时，服务端主动中止在前端只能表现为「断流」，重连耗尽后误报网络故障，用户看不到真实原因。
+- Smaller-diff alternative considered: ① 只在客户端做「断线重发整条请求」——无法避免重复计费与重复的工具调用。② 用 Redis 持久化 run 状态——run 绑定的是上游 socket，Redis 只能存已生成的帧、无法恢复生成；当前单进程、单 run ≤2000 帧，内存占用不是瓶颈，且注册表接口已与存储实现解耦，多实例部署时只需替换该文件。
+
+涉及文件：
+
+- web/vite.config.ts
+- docs/harness/architecture.md
+- docs/harness/backend-rules.md
+- server/stream-registry.js
+- server/stream-registry.test.js
+- server/server.js
+- server/server.test.js
+
+### 2026-12-08 | core | 客户端流内核：SSE 解析 + 退避续传 + 读超时 + 耗尽前核对
+
+- Added: 新增 `web/src/utils/chatStream.ts`。`parseSSE` 严格按行解析：支持 `data:` / `id:`，忽略 `: ping` 注释行，剔行尾 `\r`，未完成事件重建回 `rest`，单帧解析失败只 `console.warn`。`streamChat` 承担续传链路：未收 `[DONE]` 即断流时按 500/1000/2000ms 退避（叠加 0~200ms 抖动）重连，最多 3 次；`Last-Event-ID` 在「调用方显式传 `initialSeq`（含 `0`）/ 已进入补读 / 已收到过帧」时必带，普通重试的零帧首请求不带；4xx 不重试、`410` 直接返回 `expired`，同一 `streamId` 并发调用返回 `busy`，`onFrame` 返回 `false` 可提前结束。
+- Added: `READ_TIMEOUT_MS=10_000` 单次读取超时（内部 `ReadTimeoutError`），任意字节（含 `: ping`）到达即重置，`readTimeoutMs` 可注入；`probeStreamStatus` 在重试耗尽前核对服务端事实，自带 `PROBE_TIMEOUT_MS=3000` 期限，超时与请求失败均归 `unknown`；`settleAfterFailure` 统一请求抛错 / 5xx / 读流断三个失败出口：`finished` / `aborted` 且服务端有更多帧 → 免退避补读一次（只补一次，不计入重试），`finished` 无缺口 → `done`，补读后仍有缺口 → `error`，`aborted` → 带回 `stopReason`，`missing` → `expired`，`running` / 探测失败 → `error`。
+- Changed: 退避等待与 `AbortSignal` 竞速，点停止后不再占着会话槽位空等；`isOnline()` 返回 false 时跳过退避直接返回 `offline` 并保留 `lastSeq`，把恢复交给用户手动点击。
+- Reused: 复用既有 SSE 帧格式与 `id:` 序号、`AbortController`、Vitest；未新增依赖。
+- Why the change is unavoidable: 没有读超时，真实断网下 `reader.read()` 会挂到 TCP 超时（几十秒到几分钟），界面无法区分「模型在思考」与「连接已死」；没有耗尽前核对，会把「服务端早已完成、只是终帧丢了」或「服务端已中止」误报成网络故障，用户只能重新生成并重复计费。
+- Smaller-diff alternative considered: 只加前端读超时、不核对服务端状态。被否决：帧本身就可能丢在路上，前端无从判断该补读还是该报错，只能整条重发。
+
+涉及文件：
+
+- web/src/utils/chatStream.ts
+- web/src/utils/chatStream.test.ts
+- docs/harness/architecture.md
+
+### 2026-12-08 | core | 会话级中断态、并发槽位与流状态机
+
+- Added: `InterruptKind` 五态（`offline` / `network` / `expired` / `aborted` / `stopped`）与 `InterruptInfo{kind,text,resume?}`，仅 `offline` / `network` 携带 `resume{streamId,lastSeq}`；新增 `web/src/hooks/useOnlineStatus.ts`（`useSyncExternalStore` 订阅 `online`/`offline`）；新增 `web/src/utils/streamState.ts`（`idle` / `connecting` / `receiving` / `reconnecting` / `done` / `interrupted` 六态表驱动状态机，非法转换返回 `null`）。
+- Added: `App.tsx` 抽出 `runStream` 作为发送 / 续传 / 重新生成的唯一流执行入口，状态按会话存 `Record<conversationId, StreamSlot>` + `slotsRef` + 按会话的 `abortSourcesRef`，`MAX_CONCURRENT_STREAMS=3` 统计活跃流数；三个入口共用同一组守卫（同会话已有流直接返回；名额已满 `message.warning` 后返回，不吞输入、不杀其他会话）。新增 `handleStop`（先 `POST /api/chat/stop` 再本地 abort）、`handleInterruptClick`（`offline`/`network` 按原 `streamId` + `lastSeq` 续传，`expired` 复用 `handleRegenerate` 用新 `streamId` 重新生成替换内容）。`MessageList` 新增可点击中断提示块、`streamingMessageId` 与「重新生成」按钮，`InputArea` 加载态渲染停止按钮。
+- Changed: `useConversation` 的 `updateMessages` / `updateAssistantMessage` 首参加入 `conversationId`，切走会话后后台流不再写错会话；落盘/加载统一经 `sanitizeForStorage`——`interrupt` 只保留 `stopped` / `aborted`，`offline` / `network` / `expired` 与 `statusMessage` 剔除，`toolCalls` 的 `running` 降级为 `unknown`。错误帧保留已生成内容并写入 `interrupt(kind="aborted")`，无内容时才显示「抱歉，服务端出错」；`aborted` 文案优先取服务端原因帧，帧已丢失时用探测返回的 `stopReason` 兜底；`expired` 仅在续传收到 `410` 时写入，前端不按时间自行判定。断网即时 `message.warning` 并只 abort 本地读流（不调 stop，否则 60s 宽限与续传一并丢失）；`buildRequestMessages` 只取待回答问题自身的 `quote`。
+- Changed: 工具栏在该条流式接收中整条不渲染，结束后出现；`CopyActions` 升级为 `MessageActions`，「重新生成」只给最后一条 assistant 消息，并先清空该条旧工具卡片；重连状态行在内容区之外独立渲染，气泡已有内容时也不会被吞掉。
+- Removed: 把中断文案拼进 `content` 的写法。
+- Reused: 复用 `stream-registry` 宽限/重放与 410 契约、`chatStream` 退避链路、`updateAssistantMessage` 局部更新、antd `message`；未改服务端帧格式，未新增依赖。
+- Why the change is unavoidable: 中断信息必须随消息记下「能否恢复、恢复到哪一帧」，否则无法命中服务端 run；会话级槽位是并发名额与消息写入正确性的唯一事实源，切走会话后后台流仍要写回原会话；「重新生成」需要独立于中断入口的常驻位置，否则正常完成的消息无任何重跑方式。
+- Smaller-diff alternative considered: ① 保留单例 `isLoading`，用 `Map` 旁路记录其他会话状态——两份事实源，按钮态与写入逻辑仍不同步。② 只在中断消息上显示重新生成——`stopped` / `aborted` 这类终态消息将完全没有重跑入口。
+
+涉及文件：
+
+- web/src/hooks/useOnlineStatus.ts
+- web/src/hooks/useOnlineStatus.test.ts
+- web/src/types/conversation.ts
+- web/src/utils/streamState.ts
+- web/src/utils/streamState.test.ts
+- web/src/hooks/useConversation.ts
+- web/src/hooks/useConversation.test.ts
+- web/src/components/MessageList/index.tsx
+- web/src/components/MessageList/index.module.less
+- web/src/components/MessageList/index.test.tsx
+- web/src/components/InputArea/index.tsx
+- web/src/components/InputArea/index.module.less
+- web/src/components/InputArea/index.test.tsx
+- web/src/App.tsx
+- web/src/App.test.tsx
+- web/src/index.css
+- docs/harness/architecture.md
+- docs/harness/frontend-rules.md
+
+### 2026-12-08 | core | 提交门禁：拦截 API key 进仓库
+
+- Added: `.husky/pre-commit` 首段扫描 `git diff --cached -U0` 的新增行，命中 `sk-*` / `ghp_*` 直接 `exit 1`；位置固定在 `lint.skipLintStaged` 早退之前，因此 `npm run commit` 路径同样会被扫描。
+- Added: `scripts/git-gates.test.mjs` 两个用例（拦截含 key 的暂存 diff / 无 key 时正常放行），`runHook` 增加 `GATE_TEST_DIFF` 桩。
+- Changed: `README.md` 与 `.agents/skills/git-commit/SKILL.md` 的 pre-commit 说明统一为「API key 扫描 + `check:frontend-tdd` + lint-staged」，并写明 `commit`/`cm` 入口只跳过后两项。
+- Why the change is unavoidable: key 一旦进入 public 仓库历史，删文件也不会回收，只能靠轮换；本地门禁是唯一能在提交瞬间阻断的环节（历史上有 `.env` 被提交进 public 仓库并被自动化扫描器取用的先例）。
+- Smaller-diff alternative considered: 只依赖 GitHub Push protection —— 需要仓库开启且只对 public 仓库免费，本机其他仓库无覆盖；本地正则五行即可补齐。
+
+涉及文件：
+
+- .husky/pre-commit
+- scripts/git-gates.test.mjs
+- README.md
+- .agents/skills/git-commit/SKILL.md
